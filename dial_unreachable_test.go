@@ -73,10 +73,10 @@ func TestDialerCloseAfterServerVanishes(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// The next refusal can take one resend, up to 2 seconds if nothing was acknowledged.
+	// Refusals count from up to 2 seconds into the close, and the next one takes a resend.
 	select {
 	case <-conn.Context().Done():
-	case <-time.After(3 * time.Second):
+	case <-time.After(4 * time.Second):
 		t.Fatal("connection kept waiting for acknowledgements from a closed port")
 	}
 	if n := logs.errors.Load(); n != 0 {
@@ -84,18 +84,20 @@ func TestDialerCloseAfterServerVanishes(t *testing.T) {
 	}
 }
 
-// TestCloseWaitsForReachablePeer checks that only a refusal while a dialed connection is
-// closing ends its wait for acknowledgements.
+// TestCloseWaitsForReachablePeer checks that only a refusal of a datagram sent while a
+// dialed connection is closing ends its wait for acknowledgements.
 func TestCloseWaitsForReachablePeer(t *testing.T) {
 	for _, test := range []struct {
 		name      string
 		err       syscall.Errno
 		recovered bool
+		delayed   bool
 		listener  bool
 		closed    bool
 	}{
 		{name: "refused", err: syscall.ECONNREFUSED, closed: true},
 		{name: "refused before closing", err: syscall.ECONNREFUSED, recovered: true},
+		{name: "refused before closing but reported after", err: syscall.ECONNREFUSED, recovered: true, delayed: true},
 		{name: "no local route", err: syscall.ENETUNREACH},
 		{name: "refused on a listener's socket", err: syscall.ECONNREFUSED, listener: true},
 	} {
@@ -121,6 +123,9 @@ func TestCloseWaitsForReachablePeer(t *testing.T) {
 				}
 				if err := conn.Close(); err != nil {
 					t.Fatal(err)
+				}
+				if test.delayed {
+					conn.peerUnreachable(test.err)
 				}
 
 				go conn.startTicking()

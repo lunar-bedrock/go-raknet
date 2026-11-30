@@ -1171,14 +1171,16 @@ func (conn *Conn) writeTo(p []byte, raddr net.Addr) error {
 }
 
 // peerUnreachable handles err if it says datagrams do not reach a dialed peer. A
-// listener's shared socket may report another peer's error. Only a refusal while closing
-// ends the wait for acknowledgements: an earlier one may have been recovered from, and
-// other errors may be a brief local outage. Open connections still end by timing out.
+// listener's shared socket may report another peer's error. Only a refusal of a datagram
+// sent while closing ends the wait for acknowledgements: an earlier one may have been
+// recovered from, and other errors may be a brief local outage. Open connections still
+// end by timing out.
 func (conn *Conn) peerUnreachable(err error) bool {
 	if _, dialed := conn.handler.(dialerConnectionHandler); !dialed || !isTransientUDPReadError(err) || isMTUProbeSizeError(err) {
 		return false
 	}
-	if conn.closing.Load() != 0 && errors.Is(err, syscall.ECONNREFUSED) {
+	// In whole seconds, 2 is over a second: refusals of earlier datagrams have arrived.
+	if unix := conn.closing.Load(); unix != 0 && time.Now().Unix()-unix >= 2 && errors.Is(err, syscall.ECONNREFUSED) {
 		conn.closing.Store(1) // Backdated past the close timeout.
 	}
 	conn.handler.log().Debug("peer unreachable: "+err.Error(), "raddr", conn.raddr.String())
