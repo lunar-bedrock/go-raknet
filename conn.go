@@ -116,9 +116,6 @@ type Conn struct {
 
 	closing        atomic.Int64
 	disconnectSent atomic.Bool
-	// refused reports that the peer's port has refused a datagram since the last one
-	// received from it. A closing connection then stops waiting for acknowledgements.
-	refused atomic.Bool
 
 	ctx        context.Context
 	cancelFunc context.CancelFunc
@@ -277,7 +274,7 @@ func (conn *Conn) startTicking() {
 				conn.mu.Unlock()
 
 				since := t.Sub(time.Unix(unix, 0))
-				if since > time.Second*5 || conn.refused.Load() {
+				if since > time.Second*5 {
 					conn.closeImmediately()
 				} else if acksLeft == 0 {
 					if conn.disconnectSent.Load() {
@@ -669,7 +666,6 @@ var packetPool = sync.Pool{New: func() any { return &packet{reliability: reliabi
 func (conn *Conn) receive(b []byte) error {
 	t := time.Now()
 	conn.lastActivity.Store(&t)
-	conn.refused.Store(false)
 	if since := conn.stalledSince.Load(); since != 0 && !conn.packets.Full() {
 		// The reader caught up. Reassemblies starved while datagrams were
 		// refused get their full timeout again: the peer did not stop sending.
@@ -1168,32 +1164,25 @@ func (conn *Conn) sendDatagram(pk *packet, size uint32, retransmit bool) error {
 func (conn *Conn) writeTo(p []byte, raddr net.Addr) error {
 	if _, err := conn.conn.WriteTo(p, raddr); errors.Is(err, net.ErrClosed) {
 		return fmt.Errorf("write to: %w", err)
-	} else if _, dialed := conn.handler.(dialerConnectionHandler); dialed && isUnreachableError(err) {
-		// Only a dialed connection owns its socket: a listener's socket is shared, so an
-		// ICMP error there may belong to another peer.
-		conn.markUnreachable(err)
-	} else if err != nil {
+	} else if err != nil && !conn.peerUnreachable(err) {
 		conn.handler.log().Error("write to: "+err.Error(), "raddr", raddr.String())
 	}
 	return nil
 }
 
-// markUnreachable logs an error saying datagrams do not reach the peer at debug level.
-// Every resend and ping to a closed port draws another refusal, so only the first is
-// logged until the peer is heard from again. An open connection still ends through its
-// ping timeout. A closing one closes at its next tick, but only on a refusal: the other
-// errors can come from a brief outage of the local network.
-func (conn *Conn) markUnreachable(err error) {
-	if errors.Is(err, syscall.ECONNREFUSED) && conn.refused.Swap(true) {
-		return
+// peerUnreachable handles err if it says datagrams do not reach a dialed peer. A
+// listener's shared socket may report another peer's error. Only a refusal while closing
+// ends the wait for acknowledgements: an earlier one may have been recovered from, and
+// other errors may be a brief local outage. Open connections still end by timing out.
+func (conn *Conn) peerUnreachable(err error) bool {
+	if _, dialed := conn.handler.(dialerConnectionHandler); !dialed || !isTransientUDPReadError(err) || isMTUProbeSizeError(err) {
+		return false
+	}
+	if conn.closing.Load() != 0 && errors.Is(err, syscall.ECONNREFUSED) {
+		conn.closing.Store(1) // Backdated past the close timeout.
 	}
 	conn.handler.log().Debug("peer unreachable: "+err.Error(), "raddr", conn.raddr.String())
-}
-
-// isUnreachableError reports whether err from a connected UDP socket says the peer cannot
-// be reached. An oversized datagram is an MTU problem, not that.
-func isUnreachableError(err error) bool {
-	return isTransientUDPReadError(err) && !isMTUProbeSizeError(err)
+	return true
 }
 
 // SystemUptime estimates the remote system's uptime from its connection request.
