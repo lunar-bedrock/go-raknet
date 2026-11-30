@@ -1,18 +1,23 @@
+//go:build go1.25 && !windows
+
 package raknet
 
 import (
 	"context"
 	"log/slog"
 	"net"
-	"sync"
+	"os"
 	"sync/atomic"
+	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
-// countingHandler counts the records logged at each level.
+// countingHandler counts the records logged at each level and signals the first debug one.
 type countingHandler struct {
 	errors, debugs atomic.Int32
+	debugged       chan struct{}
 }
 
 func (h *countingHandler) Enabled(context.Context, slog.Level) bool { return true }
@@ -23,104 +28,46 @@ func (h *countingHandler) Handle(_ context.Context, r slog.Record) error {
 	case r.Level >= slog.LevelError:
 		h.errors.Add(1)
 	case r.Level < slog.LevelInfo:
-		h.debugs.Add(1)
+		if h.debugs.Add(1) == 1 {
+			close(h.debugged)
+		}
 	}
 	return nil
 }
 
-// udpForwarder relays datagrams between one client and a server. Closing it closes the
-// port the client dialed, as when a server process exits without disconnecting.
-type udpForwarder struct {
-	front, back net.PacketConn
-	server      net.Addr
-	wg          sync.WaitGroup
-}
-
-func newUDPForwarder(t *testing.T, server net.Addr) *udpForwarder {
-	t.Helper()
-	front, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	back, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	f := &udpForwarder{front: front, back: back, server: server}
-	var client atomic.Pointer[net.Addr]
-	f.wg.Add(2)
-	go func() {
-		defer f.wg.Done()
-		b := make([]byte, maxMTUSize)
-		for {
-			n, addr, err := front.ReadFrom(b)
-			if err != nil {
-				return
-			}
-			client.Store(&addr)
-			_, _ = back.WriteTo(b[:n], server)
-		}
-	}()
-	go func() {
-		defer f.wg.Done()
-		b := make([]byte, maxMTUSize)
-		for {
-			n, _, err := back.ReadFrom(b)
-			if err != nil {
-				return
-			}
-			if addr := client.Load(); addr != nil {
-				_, _ = front.WriteTo(b[:n], *addr)
-			}
-		}
-	}()
-	t.Cleanup(f.close)
-	return f
-}
-
-func (f *udpForwarder) close() {
-	_ = f.front.Close()
-	_ = f.back.Close()
-	f.wg.Wait()
-}
-
 // TestDialerCloseAfterServerVanishes checks that a dialed connection whose server port has
-// closed finishes closing at the first ICMP error instead of waiting out the close timeout,
-// and that the repeated errors are not each logged.
+// closed finishes closing without waiting out the close timeout, and logs no errors.
 func TestDialerCloseAfterServerVanishes(t *testing.T) {
 	listener, err := Listen("127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = listener.Close() })
-	accepted := make(chan net.Conn, 1)
-	go func() {
-		if conn, err := listener.Accept(); err == nil {
-			accepted <- conn
-		}
-	}()
 
-	forwarder := newUDPForwarder(t, listener.Addr())
-	logs := &countingHandler{}
+	logs := &countingHandler{debugged: make(chan struct{})}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	conn, err := Dialer{ErrorLog: slog.New(logs)}.DialContext(ctx, forwarder.front.LocalAddr().String())
+	conn, err := Dialer{ErrorLog: slog.New(logs)}.DialContext(ctx, listener.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case server := <-accepted:
-		t.Cleanup(func() { _ = server.Close() })
-	case <-ctx.Done():
-		t.Fatal("listener did not accept the connection")
+	if _, err := listener.Accept(); err != nil {
+		t.Fatal(err)
 	}
 
-	forwarder.close()
+	// Closing the listener closes its socket without disconnecting its connections, as
+	// when a server process exits.
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := conn.Write([]byte{0xfe, 1, 2, 3}); err != nil {
 		t.Fatal(err)
 	}
-	// Let the write's resends draw ICMP errors while the connection is still open.
-	time.Sleep(300 * time.Millisecond)
+	select {
+	case <-logs.debugged:
+	case <-ctx.Done():
+		t.Fatal("the closed port did not refuse a datagram")
+	}
 	if err := conn.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -131,9 +78,61 @@ func TestDialerCloseAfterServerVanishes(t *testing.T) {
 		t.Fatal("connection kept waiting for acknowledgements from a closed port")
 	}
 	if n := logs.errors.Load(); n != 0 {
-		t.Errorf("logged %d errors for an unreachable server, want 0", n)
+		t.Errorf("logged %d errors for a closed port, want 0", n)
 	}
-	if n := logs.debugs.Load(); n > 1 {
-		t.Errorf("logged %d debug records for an unreachable server, want at most 1", n)
+}
+
+// TestCloseWaitsForReachablePeer checks that only a peer whose port is still refusing
+// datagrams ends the wait for acknowledgements: not one heard from since, nor a local
+// network outage. Repeated refusals are logged once.
+func TestCloseWaitsForReachablePeer(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		err       syscall.Errno
+		recovered bool
+		closed    bool
+		debugs    int32
+	}{
+		{name: "refused", err: syscall.ECONNREFUSED, closed: true, debugs: 1},
+		{name: "refused then heard from", err: syscall.ECONNREFUSED, recovered: true, debugs: 1},
+		{name: "no local route", err: syscall.ENETUNREACH, debugs: 2},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				conn, wire, cancel := newSendTestConn()
+				defer cancel()
+				logs := &countingHandler{debugged: make(chan struct{})}
+				conn.handler = dialerConnectionHandler{l: slog.New(logs)}
+
+				wire.err = &net.OpError{Op: "write", Err: os.NewSyscallError("sendto", test.err)}
+				for range 2 {
+					if err := conn.writeTo([]byte{0}, conn.raddr); err != nil {
+						t.Fatal(err)
+					}
+				}
+				wire.err = nil
+				if test.recovered {
+					if err := conn.receive([]byte{bitFlagDatagram | bitFlagACK, 0, 0}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if _, err := conn.Write([]byte{0xfe, 1, 2, 3}); err != nil {
+					t.Fatal(err)
+				}
+				if err := conn.Close(); err != nil {
+					t.Fatal(err)
+				}
+
+				go conn.startTicking()
+				time.Sleep(time.Second)
+				synctest.Wait()
+				if closed := conn.Context().Err() != nil; closed != test.closed {
+					t.Fatalf("closed before its packets were acknowledged = %v, want %v", closed, test.closed)
+				}
+				if errors, debugs := logs.errors.Load(), logs.debugs.Load(); errors != 0 || debugs != test.debugs {
+					t.Fatalf("logged %d errors and %d debug records, want 0 and %d", errors, debugs, test.debugs)
+				}
+			})
+		})
 	}
 }

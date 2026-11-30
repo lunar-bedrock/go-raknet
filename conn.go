@@ -12,6 +12,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/sandertv/go-raknet/internal"
@@ -115,9 +116,9 @@ type Conn struct {
 
 	closing        atomic.Int64
 	disconnectSent atomic.Bool
-	// unreachable is set by the first ICMP error that says datagrams no longer reach
-	// the peer. A closing connection then stops waiting for acknowledgements.
-	unreachable atomic.Bool
+	// refused reports that the peer's port has refused a datagram since the last one
+	// received from it. A closing connection then stops waiting for acknowledgements.
+	refused atomic.Bool
 
 	ctx        context.Context
 	cancelFunc context.CancelFunc
@@ -276,7 +277,7 @@ func (conn *Conn) startTicking() {
 				conn.mu.Unlock()
 
 				since := t.Sub(time.Unix(unix, 0))
-				if since > time.Second*5 || conn.unreachable.Load() {
+				if since > time.Second*5 || conn.refused.Load() {
 					conn.closeImmediately()
 				} else if acksLeft == 0 {
 					if conn.disconnectSent.Load() {
@@ -668,6 +669,7 @@ var packetPool = sync.Pool{New: func() any { return &packet{reliability: reliabi
 func (conn *Conn) receive(b []byte) error {
 	t := time.Now()
 	conn.lastActivity.Store(&t)
+	conn.refused.Store(false)
 	if since := conn.stalledSince.Load(); since != 0 && !conn.packets.Full() {
 		// The reader caught up. Reassemblies starved while datagrams were
 		// refused get their full timeout again: the peer did not stop sending.
@@ -1176,18 +1178,20 @@ func (conn *Conn) writeTo(p []byte, raddr net.Addr) error {
 	return nil
 }
 
-// markUnreachable records an ICMP error saying datagrams no longer reach the peer. On a
-// connected socket every later resend and ping draws another one, so only the first is
-// logged, at debug level. An open connection still ends through its ping timeout, because
-// such errors can be transient; a closing one closes at its next tick.
+// markUnreachable logs an error saying datagrams do not reach the peer at debug level.
+// Every resend and ping to a closed port draws another refusal, so only the first is
+// logged until the peer is heard from again. An open connection still ends through its
+// ping timeout. A closing one closes at its next tick, but only on a refusal: the other
+// errors can come from a brief outage of the local network.
 func (conn *Conn) markUnreachable(err error) {
-	if conn.unreachable.CompareAndSwap(false, true) {
-		conn.handler.log().Debug("peer unreachable: "+err.Error(), "raddr", conn.raddr.String())
+	if errors.Is(err, syscall.ECONNREFUSED) && conn.refused.Swap(true) {
+		return
 	}
+	conn.handler.log().Debug("peer unreachable: "+err.Error(), "raddr", conn.raddr.String())
 }
 
-// isUnreachableError reports whether err is an ICMP error from a connected UDP socket that
-// says the peer cannot be reached. An oversized datagram is an MTU problem, not that.
+// isUnreachableError reports whether err from a connected UDP socket says the peer cannot
+// be reached. An oversized datagram is an MTU problem, not that.
 func isUnreachableError(err error) bool {
 	return isTransientUDPReadError(err) && !isMTUProbeSizeError(err)
 }
